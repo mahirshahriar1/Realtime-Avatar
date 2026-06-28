@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <tit        <label for="chunkSendDelay">6. Delay Between Chunks (ms):</label>
+        <input type="number" id="chunkSendDelay" value="50" min="0">
+        
+        <h3>Dynamic Context Settings</h3>
+        <label for="enableContextualPrompts">
+            <input type="checkbox" id="enableContextualPrompts" checked> Enable contextual prompts with each question
+        </label>
+        
+        <label for="contextualPrompt">Additional context for each response:</label>
+        <textarea id="contextualPrompt" rows="3" style="width: calc(100% - 22px); padding: 10px; border: 1px solid #ccc; border-radius: 4px; resize: vertical;" placeholder="e.g., Focus on practical advice, Consider current market conditions, Be encouraging and positive">Remember to be enthusiastic and use natural conversation starters like 'Great question!' or 'Let me think about that.' Keep responses under 15 words per sentence.</textarea>
+    </div>OpenAI Realtime S2S to MuseTalk Pipeline</title>
+  <style>
+    body { font-family: sans-serif; margin: 20px; line-height: 1.6; background-color: #f4f4f9; }
+    #conversation-container { max-width: 700px; margin: auto; padding: 20px; border: 1px solid #ddd; border-radius: 8px; background-color: #fff; box-shadow: 0 2px 10px rgba(0,0,0,0.05); }
+    input[type="text"], input[type="number"] { width: calc(100% - 22px); padding: 10px; margin-bottom: 10px; border: 1px solid #ccc; border-radius: 4px; }
+    button { padding: 10px 15px; background-color: #007bff; color: white; border: none; border-radius: 4px; cursor: pointer; margin-right: 5px; transition: background-color 0.2s; }
+    button:hover:not(:disabled) { background-color: #0056b3; }
+    button:disabled { background-color: #ccc; cursor: not-allowed; }
+    /* New style for the muted button state */
+    button.muted-state { background-color: #ffc107; color: #212529; border-color: #ffc107; }
+    button.muted-state:hover:not(:disabled) { background-color: #e0a800; }
+
+    h1, h2 { color: #333; border-bottom: 2px solid #eee; padding-bottom: 5px; }
+    label { display: block; margin-bottom: 5px; font-weight: bold; color: #555; }
+    .log-area { border: 1px solid #ccc; padding: 10px; min-height: 100px; margin-top:10px; background-color: #f9f9f9; border-radius: 4px; max-height: 250px; overflow-y: auto; font-family: 'Courier New', Courier, monospace; font-size: 0.9em; }
+    .log-area p { margin: 2px 0; padding-bottom: 2px; border-bottom: 1px dotted #eee; }
+    .log-area p:last-child { border-bottom: none; }
+    .assistant-chunk { color: #0056b3; font-weight: bold; }
+    .sent-chunk { color: #28a745; }
+    .error-log { color: #dc3545; font-weight: bold; }
+    .settings-group { margin-bottom: 20px; padding: 15px; border: 1px dashed #ddd; border-radius: 8px; background-color: #fafafa; }
+    #status { margin-top: 15px; padding: 10px; background-color: #e9ecef; border-radius: 4px; text-align: center; font-weight: bold; }
+    .simulation-notice { padding: 10px; background-color: #fff3cd; border: 1px solid #ffeeba; color: #856404; border-radius: 4px; text-align: center; font-weight: bold; margin-bottom: 15px; }
+    .info-notice { padding: 10px; background-color: #d1ecf1; border: 1px solid #bee5eb; color: #0c5460; border-radius: 4px; margin-bottom: 15px; font-size: 0.9em; }
+  </style>
+</head>
+<body>
+
+  <div id="conversation-container">
+    <h1>Realtime Speech-to-Speech to Avatar Pipeline</h1>
+    <div id="simulationNoticeContainer"></div>
+
+    <div class="info-notice">
+      <b>Session ID Logic:</b> A unique session ID is generated for each user speech input and OpenAI response. This allows proper handling of interruptions and separate processing of each response.
+    </div>
+    
+    <button onclick="startSession()" id="start-session-button">Start Conversation</button>
+    <!-- New Mute Toggle Button -->
+    <button onclick="toggleMicrophone()" id="toggle-mic-button" style="display:none;">Mute Mic</button>
+    <button onclick="endSession()" id="end-session-button" style="display:none;">End Conversation</button>
+    <div id="status">Status: Idle</div>
+
+    <div class="settings-group">
+        <h2>MuseTalk Pipeline Settings</h2>
+        <label for="musetalkSessionIdInput">MuseTalk Base Session ID:</label>
+        <input type="text" id="musetalkSessionIdInput" value="demo_session_01">
+        
+        <h3>Smart Chunking & Avatar Optimization</h3>
+        <p style="font-size: 0.9em; color: #666;">
+          Optimized chunking strategy for fast avatar inference with intelligent handling of sentence boundaries and comma-separated content.
+        </p>
+        
+        <label for="initialChunkWords">1. First Chunk - Min Words (for fast start):</label>
+        <input type="number" id="initialChunkWords" value="8" min="1">
+
+        <label for="initialChunkMaxWords">2. First Chunk - Max Words (avoid long initial chunks):</label>
+        <input type="number" id="initialChunkMaxWords" value="8" min="1">
+
+        <label for="pacingChunkMinWords">3. Regular Chunks - Min Words:</label>
+        <input type="number" id="pacingChunkMinWords" value="5" min="1">
+        
+        <label for="pacingChunkTargetWords">4. Regular Chunks - Target Words:</label>
+        <input type="number" id="pacingChunkTargetWords" value="8" min="1">
+
+        <label for="commaMinWords">5. Min Words in Comma Chunks (total words when ending with comma):</label>
+        <input type="number" id="commaMinWords" value="5" min="1">
+
+        <label for="chunkSendDelay">6. Delay Between Chunks (ms):</label>
+        <input type="number" id="chunkSendDelay" value="75" min="0">
+    </div>
+
+    <h2>Assistant's Live Response (from OpenAI)</h2>
+    <div id="assistantTranscriptArea" class="log-area"></div>
+    
+    <h2>Chunks Sent to MuseTalk Server (Python Backend)</h2>
+    <div id="sentChunksLog" class="log-area"></div>
+    
+  </div>
+
+  <script>
+    // ---- CONFIGURATION ----
+    const SIMULATE_PYTHON_SERVER = false; 
+    const PYTHON_SERVER_PORT = 5000;
+    const CHUNK_POST_URL = `http://localhost:${PYTHON_SERVER_PORT}/api/receive-chunk`;
+    // ---- END CONFIGURATION ----
+    
+    let pc, dc, micStream, audioEl, ephemeralKey;
+    let isMicMuted = false; // New state variable for mute status
+
+    const startButton = document.getElementById('start-session-button');
+    const endButton = document.getElementById('end-session-button');
+    const toggleMicButton = document.getElementById('toggle-mic-button'); // New button reference
+    const statusDiv = document.getElementById('status');
+    const assistantTranscriptArea = document.getElementById('assistantTranscriptArea');
+    const sentChunksLog = document.getElementById('sentChunksLog');
+    const musetalkSessionIdInput = document.getElementById('musetalkSessionIdInput');
+    const simulationNoticeContainer = document.getElementById('simulationNoticeContainer');
+
+    let INITIAL_CHUNK_MIN_WORDS, INITIAL_CHUNK_MAX_WORDS, PACING_CHUNK_MIN_WORDS, PACING_CHUNK_TARGET_WORDS, COMMA_MIN_WORDS, CHUNK_SEND_DELAY_MS;
+    const PUNCTUATION_TO_SPLIT_ON_REGEX = /[.?!]/; // Removed comma and semicolon for better control
+    const COMMA_PAUSE_REGEX = /[,;]/; // Separate regex for comma/semicolon handling 
+
+    let currentResponseId = 0;
+    let isProcessingResponse = false;
+
+    let chunkSendQueue = [];
+    let isProcessingSendQueue = false;
+    let isFirstChunkOfSession = true;
+    let chunkingProcessingBuffer = ""; 
+    let fullTranscriptDisplay = ""; 
+
+    if (SIMULATE_PYTHON_SERVER) {
+        const notice = document.createElement('div');
+        notice.className = 'simulation-notice';
+        notice.innerHTML = '⚠️ PYTHON SERVER SIMULATION IS ACTIVE ⚠️<br/>Chunks will be logged but not sent to a real backend.';
+        simulationNoticeContainer.appendChild(notice);
+    }
+
+    function updateChunkingParameters() {
+        INITIAL_CHUNK_MIN_WORDS = parseInt(document.getElementById('initialChunkWords').value, 10) || 4;
+        INITIAL_CHUNK_MAX_WORDS = parseInt(document.getElementById('initialChunkMaxWords').value, 10) || 8;
+        PACING_CHUNK_MIN_WORDS = parseInt(document.getElementById('pacingChunkMinWords').value, 10) || 3;
+        PACING_CHUNK_TARGET_WORDS = parseInt(document.getElementById('pacingChunkTargetWords').value, 10) || 8;
+        COMMA_MIN_WORDS = parseInt(document.getElementById('commaMinWords').value, 10) || 5;
+        CHUNK_SEND_DELAY_MS = parseInt(document.getElementById('chunkSendDelay').value, 10) || 50;
+    }
+    
+    function logTo(area, message, type = 'info') {
+        const p = document.createElement('p');
+        p.className = `${type}-log`;
+        p.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
+        area.appendChild(p);
+        area.scrollTop = area.scrollHeight;
+    }
+    
+    function setUIState(isSessionActive) {
+        startButton.disabled = isSessionActive;
+        endButton.style.display = isSessionActive ? 'inline-block' : 'none';
+        toggleMicButton.style.display = isSessionActive ? 'inline-block' : 'none'; // Show/hide mute button
+        
+        document.getElementById('musetalkSessionIdInput').disabled = isSessionActive;
+        document.getElementById('initialChunkWords').disabled = isSessionActive;
+        document.getElementById('initialChunkMaxWords').disabled = isSessionActive;
+        document.getElementById('pacingChunkMinWords').disabled = isSessionActive;
+        document.getElementById('pacingChunkTargetWords').disabled = isSessionActive;
+        document.getElementById('commaMinWords').disabled = isSessionActive;
+        document.getElementById('chunkSendDelay').disabled = isSessionActive;
+        
+        if (!isSessionActive) {
+            assistantTranscriptArea.innerHTML = '';
+            sentChunksLog.innerHTML = '';
+            chunkingProcessingBuffer = "";
+            fullTranscriptDisplay = "";
+            // Reset mute button on session end
+            isMicMuted = false;
+            toggleMicButton.textContent = 'Mute Mic';
+            toggleMicButton.classList.remove('muted-state');
+        }
+    }
+
+    // New function to toggle the microphone
+    function toggleMicrophone() {
+        if (!micStream) return; // Safety check
+
+        isMicMuted = !isMicMuted; // Flip the state
+
+        // Enable or disable all audio tracks in the stream
+        micStream.getAudioTracks().forEach(track => {
+            track.enabled = !isMicMuted;
+        });
+
+        // Update button text and style
+        if (isMicMuted) {
+            toggleMicButton.textContent = 'Unmute Mic';
+            toggleMicButton.classList.add('muted-state');
+            statusDiv.textContent = 'Mic Muted';
+        } else {
+            toggleMicButton.textContent = 'Mute Mic';
+            toggleMicButton.classList.remove('muted-state');
+            statusDiv.textContent = 'Session active. Speak now.';
+        }
+    }
+    
+    function startNewResponse() {
+        currentResponseId++;
+        isProcessingResponse = true;
+        isFirstChunkOfSession = true;
+        chunkingProcessingBuffer = "";
+        fullTranscriptDisplay = "";
+        logTo(sentChunksLog, `--- New Response #${currentResponseId} Started ---`, 'info');
+    }
+
+    function endCurrentResponse() {
+        if (isProcessingResponse) {
+            if (chunkingProcessingBuffer.trim().length > 0) {
+                processAndSendStreamedChunks(true);
+            }
+            isProcessingResponse = false;
+            logTo(sentChunksLog, `--- Response #${currentResponseId} Completed ---`, 'info');
+        }
+    }
+
+    async function queueChunkForSending(chunkText) {
+      chunkSendQueue.push({text: chunkText, responseId: currentResponseId});
+      if (!isProcessingSendQueue) {
+        processNextChunkInQueue();
+      }
+    }
+
+    async function processNextChunkInQueue() {
+        if (chunkSendQueue.length === 0) {
+            isProcessingSendQueue = false;
+            return;
+        }
+        isProcessingSendQueue = true;
+        const {text: chunkText, responseId} = chunkSendQueue.shift();
+        
+        const baseSessionId = musetalkSessionIdInput.value.trim();
+        const fullSessionId = `${baseSessionId}_resp_${responseId}`;
+
+        if (!baseSessionId && !SIMULATE_PYTHON_SERVER) {
+            logTo(sentChunksLog, `ERROR: Cannot send chunk. MuseTalk Base Session ID is required.`, 'error');
+            isProcessingSendQueue = false;
+            setTimeout(processNextChunkInQueue, CHUNK_SEND_DELAY_MS);
+            return;
+        }
+
+        logTo(sentChunksLog, `Sending to SID [${fullSessionId}]: "${chunkText}"`, 'sent-chunk');
+
+        if (SIMULATE_PYTHON_SERVER) {
+            console.log(`[SIMULATED SEND] Chunk: "${chunkText}", Session ID: "${fullSessionId}"`);
+        } else {
+            try {
+                const response = await fetch(CHUNK_POST_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ chunk: chunkText, session_id: fullSessionId }),
+                });
+                if (!response.ok) {
+                    const errorData = await response.json();
+                    logTo(sentChunksLog, `ERROR sending chunk: ${response.status} - ${errorData.error || 'Unknown Error'}`, 'error');
+                }
+            } catch (error) {
+                logTo(sentChunksLog, `FATAL: Network error sending chunk: ${error.message}`, 'error');
+            }
+        }
+        isProcessingSendQueue = false;
+        if (chunkSendQueue.length > 0) {
+            setTimeout(processNextChunkInQueue, CHUNK_SEND_DELAY_MS);
+        }
+    }
+
+    async function startSession() {
+      updateChunkingParameters(); setUIState(true); statusDiv.textContent = 'Starting session...';
+      currentResponseId = 0; isProcessingResponse = false;
+      isMicMuted = false; // Ensure mic is unmuted at the start
+      try {
+        const res = await fetch("/session"); const session = await res.json(); ephemeralKey = session.client_secret.value;
+        statusDiv.textContent = 'Ephemeral key acquired.';
+        pc = new RTCPeerConnection();
+        pc.onconnectionstatechange = () => { statusDiv.textContent = `WebRTC State: ${pc.connectionState}`; if (["failed", "disconnected", "closed"].includes(pc.connectionState)) endSession(); };
+        if (audioEl) audioEl.remove(); audioEl = document.createElement("audio"); audioEl.autoplay = true; document.body.appendChild(audioEl);
+        pc.ontrack = e => { audioEl.srcObject = e.streams[0] || e.streams; };
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true }); micStream.getTracks().forEach(track => pc.addTrack(track, micStream));
+        dc = pc.createDataChannel("oai-events", {ordered: true});
+        dc.onopen = () => console.log("Data channel opened."); dc.onclose = () => console.log("Data channel closed.");
+        dc.addEventListener("message", (e) => {
+          const data = JSON.parse(e.data);
+          
+          // Detect when user starts speaking to send contextual prompt
+          if (data.type === "input_audio_buffer.speech_started") {
+            sendContextualPrompt();
+          }
+          
+          if (data.type === "response.audio_transcript.delta" && data.delta) {
+            if (!isProcessingResponse) {
+              startNewResponse();
+            }
+            assistantTranscriptArea.innerHTML = `<p>${fullTranscriptDisplay}${data.delta}</p>`; 
+            chunkingProcessingBuffer += data.delta; processAndSendStreamedChunks(); 
+          } else if (data.type === "response.audio_transcript.done") {
+            fullTranscriptDisplay = data.transcript; 
+            assistantTranscriptArea.innerHTML = `<p class="assistant-chunk">${fullTranscriptDisplay}</p>`;
+            processAndSendStreamedChunks(true);
+            endCurrentResponse();
+          } else if (data.type === "error") { 
+            logTo(assistantTranscriptArea, `ERROR: ${data.message}`, 'error'); 
+            endCurrentResponse();
+            endSession(); 
+          }
+        });
+        const offer = await pc.createOffer(); await pc.setLocalDescription(offer);
+        const model = "gpt-4o";
+        const sdpRes = await fetch(`https://api.openai.com/v1/realtime?model=${model}`, { method: "POST", body: offer.sdp, headers: { Authorization: `Bearer ${ephemeralKey}`, "Content-Type": "application/sdp" }, });
+        const answerSdp = await sdpRes.text(); await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+        statusDiv.textContent = 'Session active. Speak now.';
+      } catch (error) { statusDiv.textContent = `Error: ${error.message}`; console.error("Error starting session:", error); setUIState(false); if (pc) pc.close(); }
+    }
+
+    function endSession() {
+      if (pc) { pc.getSenders().forEach(sender => sender.track?.stop()); pc.close(); pc = null; }
+      micStream?.getTracks().forEach(track => track.stop()); audioEl?.srcObject?.getTracks().forEach(track => track.stop());
+      if (audioEl) audioEl.remove();
+      
+      endCurrentResponse();
+      
+      if (currentResponseId > 0) {
+        queueChunkForSending("__END_SESSION__"); 
+      }
+      
+      setUIState(false); 
+      statusDiv.textContent = 'Session ended.';
+      currentResponseId = 0;
+      isProcessingResponse = false;
+    }
+    
+    function processAndSendStreamedChunks(isFlush = false) {
+        while (true) {
+            let chunkToSend = null;
+            let chunkLengthInOriginalBuffer = 0;
+            
+            // Smart chunking strategy for avatar inference
+            const words = chunkingProcessingBuffer.split(/\s+/).filter(Boolean);
+            if (words.length === 0) break;
+            
+            // Strategy 1: Look for sentence endings (. ! ?)
+            const sentenceEndMatch = chunkingProcessingBuffer.match(PUNCTUATION_TO_SPLIT_ON_REGEX);
+            if (sentenceEndMatch) {
+                const sentenceEndIndex = sentenceEndMatch.index + 1;
+                const potentialChunk = chunkingProcessingBuffer.substring(0, sentenceEndIndex);
+                const wordCount = potentialChunk.split(/\s+/).filter(Boolean).length;
+                
+                if (isFirstChunkOfSession) {
+                    // For first chunk: ensure it's not too short AND not too long
+                    if (wordCount >= INITIAL_CHUNK_MIN_WORDS && wordCount <= INITIAL_CHUNK_MAX_WORDS) {
+                        chunkToSend = potentialChunk;
+                        chunkLengthInOriginalBuffer = sentenceEndIndex;
+                    } else if (wordCount > INITIAL_CHUNK_MAX_WORDS) {
+                        // First sentence is too long, break it at a comma or after target words
+                        const breakResult = findOptimalBreakpoint(chunkingProcessingBuffer, INITIAL_CHUNK_MAX_WORDS, true);
+                        if (breakResult) {
+                            chunkToSend = breakResult.text;
+                            chunkLengthInOriginalBuffer = breakResult.length;
+                        }
+                    }
+                } else {
+                    // For subsequent chunks: standard minimum
+                    if (wordCount >= PACING_CHUNK_MIN_WORDS) {
+                        chunkToSend = potentialChunk;
+                        chunkLengthInOriginalBuffer = sentenceEndIndex;
+                    }
+                }
+            }
+            
+            // Strategy 2: Handle comma-separated content smartly
+            if (!chunkToSend) {
+                const commaMatch = chunkingProcessingBuffer.match(COMMA_PAUSE_REGEX);
+                if (commaMatch) {
+                    const commaIndex = commaMatch.index + 1;
+                    const potentialChunk = chunkingProcessingBuffer.substring(0, commaIndex);
+                    const wordCount = potentialChunk.split(/\s+/).filter(Boolean).length;
+                    
+                    // Only send comma chunks if the entire chunk has enough words
+                    if (wordCount >= COMMA_MIN_WORDS) {
+                        chunkToSend = potentialChunk;
+                        chunkLengthInOriginalBuffer = commaIndex;
+                    }
+                }
+            }
+            
+            // Strategy 3: Break long content without punctuation
+            if (!chunkToSend && words.length >= PACING_CHUNK_TARGET_WORDS) {
+                const breakResult = findOptimalBreakpoint(chunkingProcessingBuffer, PACING_CHUNK_TARGET_WORDS, false);
+                if (breakResult) {
+                    chunkToSend = breakResult.text;
+                    chunkLengthInOriginalBuffer = breakResult.length;
+                }
+            }
+            
+            // Strategy 4: Flush remaining content
+            if (!chunkToSend && isFlush && chunkingProcessingBuffer.trim().length > 0) {
+                const remainingWords = words.length;
+                // Only flush if we have enough words or if it's the final piece
+                if (remainingWords >= PACING_CHUNK_MIN_WORDS || isFlush) {
+                    chunkToSend = chunkingProcessingBuffer.trim();
+                    chunkLengthInOriginalBuffer = chunkingProcessingBuffer.length;
+                }
+            }
+            
+            // Send the chunk if we found one
+            if (chunkToSend) {
+                const trimmedChunk = chunkToSend.trim();
+                if (trimmedChunk) {
+                    queueChunkForSending(trimmedChunk);
+                    const endsWithPunct = /[.!?]/.test(trimmedChunk.slice(-1));
+                    fullTranscriptDisplay += trimmedChunk + (endsWithPunct ? " " : " ");
+                    
+                    if (isFirstChunkOfSession) {
+                        isFirstChunkOfSession = false;
+                        const wordCount = trimmedChunk.split(/\s+/).filter(Boolean).length;
+                        logTo(sentChunksLog, `First chunk sent for fast avatar start: ${wordCount} words`, 'info');
+                    }
+                }
+                
+                // Remove processed content from buffer
+                chunkingProcessingBuffer = chunkingProcessingBuffer.substring(chunkLengthInOriginalBuffer).trimStart();
+            } else {
+                break; // No more chunks to process
+            }
+        }
+    }
+    
+    // Helper function to find optimal breakpoints in text - ensures word boundaries
+    function findOptimalBreakpoint(text, targetWords, isFirstChunk) {
+        const words = text.split(/\s+/).filter(Boolean);
+        if (words.length < targetWords) return null;
+        
+        const minWords = isFirstChunk ? INITIAL_CHUNK_MIN_WORDS : PACING_CHUNK_MIN_WORDS;
+        
+        // Get the target number of words
+        const candidateWords = words.slice(0, targetWords);
+        let candidateText = candidateWords.join(' ');
+        
+        // Look for comma or semicolon within the candidate text to break earlier
+        const commaMatches = candidateText.match(/^(.+?[,;])\s*/);
+        if (commaMatches && commaMatches[1]) {
+            const textBeforeComma = commaMatches[1];
+            const wordsBeforeComma = textBeforeComma.split(/\s+/).filter(Boolean).length;
+            
+            if (wordsBeforeComma >= minWords) {
+                // Find the exact position in original text where this comma chunk ends
+                const commaEndPosition = findWordBoundaryPosition(text, wordsBeforeComma);
+                return {
+                    text: textBeforeComma,
+                    length: commaEndPosition
+                };
+            }
+        }
+        
+        // Fallback: break at exact word boundary after target words
+        const wordBoundaryPosition = findWordBoundaryPosition(text, targetWords);
+        return {
+            text: candidateText,
+            length: wordBoundaryPosition
+        };
+    }
+    
+    // Helper function to find the character position after a specific number of words
+    function findWordBoundaryPosition(text, wordCount) {
+        const words = text.split(/\s+/).filter(Boolean);
+        if (wordCount >= words.length) return text.length;
+        
+        let position = 0;
+        let foundWords = 0;
+        
+        // Find the position after the specified number of words
+        for (let i = 0; i < text.length && foundWords < wordCount; i++) {
+            if (/\s/.test(text[i])) {
+                // Skip multiple whitespace characters
+                while (i < text.length && /\s/.test(text[i])) {
+                    i++;
+                }
+                foundWords++;
+                position = i;
+                i--; // Adjust for the loop increment
+            } else if (foundWords === 0) {
+                // We're in the first word
+                position = i + 1;
+            }
+        }
+        
+        // If we found fewer words than requested, return the entire text length
+        if (foundWords < wordCount) {
+            // Find the end of the last word
+            let lastWordEnd = text.length;
+            for (let i = text.length - 1; i >= 0; i--) {
+                if (!/\s/.test(text[i])) {
+                    lastWordEnd = i + 1;
+                    break;
+                }
+            }
+            return lastWordEnd;
+        }
+        
+        return position;
+    }
+
+    document.addEventListener('DOMContentLoaded', () => setUIState(false));
+  </script>
+</body>
+</html>

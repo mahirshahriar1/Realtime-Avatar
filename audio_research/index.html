@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>OpenAI Realtime with VAD</title>
+</head>
+<body>
+
+  <h1>Realtime Speech-to-Speech with VAD Chunking</h1>
+  <button id="startButton" onclick="startSession()">Start Conversation</button>
+  <p id="status">Status: Idle</p>
+
+  <script>
+    const startButton = document.getElementById('startButton');
+    const statusDiv = document.getElementById('status');
+
+    // --- VAD Integration Start ---
+    let vadSocket;
+    let audioContext;
+    let workletNode;
+    // --- VAD Integration End ---
+
+    async function startSession() {
+      try {
+        startButton.disabled = true;
+        statusDiv.textContent = 'Status: Setting up VAD pipeline...';
+
+        // --- VAD Integration Start ---
+        // Step 1: Set up our VAD pipeline and connect to the Python server.
+        await setupVadPipeline();
+        statusDiv.textContent = 'Status: VAD pipeline ready. Fetching OpenAI session...';
+        // --- VAD Integration End ---
+
+        // Step 2: Fetch ephemeral key from your Node.js server
+        const res = await fetch("/session");
+        if (!res.ok) {
+          const error = await res.json();
+          throw new Error(`Failed to get session: ${error.details || res.statusText}`);
+        }
+        const session = await res.json();
+        const EPHEMERAL_KEY = session.client_secret.value;
+
+        // Step 3: Create RTCPeerConnection for OpenAI
+        const pc = new RTCPeerConnection();
+
+        // Step 4: Set up audio output for playback AND VAD processing
+        const audioEl = document.createElement("audio");
+        audioEl.autoplay = true;
+        document.body.appendChild(audioEl);
+
+        pc.ontrack = e => {
+          console.log("Received remote audio track from OpenAI.");
+          // Play the audio so the user can hear the response
+          audioEl.srcObject = e.streams[0];
+
+          // --- VAD Integration Start ---
+          // **THE HOOK**: Also, connect the incoming stream to our VAD processing pipeline
+          if (audioContext && workletNode) {
+            console.log("Connecting OpenAI audio to VAD pipeline.");
+            const openAiAudioSource = audioContext.createMediaStreamSource(e.streams[0]);
+            openAiAudioSource.connect(workletNode);
+          }
+          // --- VAD Integration End ---
+        };
+
+        // Step 5: Get microphone input to send to OpenAI
+        const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        micStream.getTracks().forEach(track => pc.addTrack(track, micStream));
+
+        // Step 6: Set up data channel for events (transcripts, etc.)
+        const dc = pc.createDataChannel("oai-events");
+        dc.addEventListener("message", (e) => {
+          const data = JSON.parse(e.data);
+          if (data.type === "response.audio_transcript.delta") {
+            console.log("Assistant says (partial):", data.delta);
+          } else if (data.type === "response.audio_transcript.done") {
+            console.log("Assistant says (final):", data.transcript);
+          }
+        });
+
+        // Step 7: Create and send SDP offer to OpenAI
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        statusDiv.textContent = 'Status: Sending offer to OpenAI...';
+
+        const model = "gpt-4o-realtime-preview-2024-12-17";
+        const sdpRes = await fetch(`https://api.openai.com/v1/realtime?model=${model}`, {
+          method: "POST",
+          body: offer.sdp,
+          headers: {
+            Authorization: `Bearer ${EPHEMERAL_KEY}`,
+            "Content-Type": "application/sdp"
+          },
+        });
+
+        const answerSdp = await sdpRes.text();
+        await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+
+        statusDiv.textContent = 'Status: Conversation started! Speak into your microphone.';
+        console.log("Realtime session with OpenAI started.");
+
+      } catch (error) {
+        console.error("Error starting session:", error);
+        statusDiv.textContent = `Error: ${error.message}`;
+        startButton.disabled = false;
+      }
+    }
+
+    // --- VAD Integration Start ---
+    // This function sets up the connection to our Python VAD server
+    // and prepares the audio processing worklet.
+    async function setupVadPipeline() {
+      const VAD_WS_URL = 'ws://localhost:8765';
+      vadSocket = new WebSocket(VAD_WS_URL);
+
+      return new Promise((resolve, reject) => {
+        vadSocket.onopen = async () => {
+          console.log('Connected to Python VAD server.');
+          try {
+            audioContext = new AudioContext({ sampleRate: 16000 }); // Match the sample rate in Python
+            await audioContext.audioWorklet.addModule('audio-processor.js');
+            workletNode = new AudioWorkletNode(audioContext, 'audio-processor');
+
+            // This is the bridge: messages from the worklet are sent to the VAD server
+            workletNode.port.onmessage = (event) => {
+              if (vadSocket.readyState === WebSocket.OPEN) {
+                vadSocket.send(event.data);
+              }
+            };
+            console.log('AudioWorklet for VAD is ready.');
+            resolve();
+          } catch (error) {
+            console.error('Failed to set up AudioWorklet:', error);
+            reject(error);
+          }
+        };
+
+        vadSocket.onerror = (error) => {
+          console.error('Python VAD WebSocket Error:', error);
+          reject(new Error('Could not connect to the Python VAD server on ws://localhost:8765. Is it running?'));
+        };
+      });
+    }
+    // --- VAD Integration End ---
+
+  </script>
+</body>
+</html>

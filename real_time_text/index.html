@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>OpenAI Realtime S2S to MuseTalk Pipeline</title>
+  <style>
+    body { font-family: sans-serif; margin: 20px; line-height: 1.6; background-color: #f4f4f9; }
+    #conversation-container { max-width: 700px; margin: auto; padding: 20px; border: 1px solid #ddd; border-radius: 8px; background-color: #fff; box-shadow: 0 2px 10px rgba(0,0,0,0.05); }
+    input[type="text"], input[type="number"] { width: calc(100% - 22px); padding: 10px; margin-bottom: 10px; border: 1px solid #ccc; border-radius: 4px; }
+    button { padding: 10px 15px; background-color: #007bff; color: white; border: none; border-radius: 4px; cursor: pointer; margin-right: 5px; transition: background-color 0.2s; }
+    button:hover:not(:disabled) { background-color: #0056b3; }
+    button:disabled { background-color: #ccc; cursor: not-allowed; }
+    /* New style for the muted button state */
+    button.muted-state { background-color: #ffc107; color: #212529; border-color: #ffc107; }
+    button.muted-state:hover:not(:disabled) { background-color: #e0a800; }
+
+    h1, h2 { color: #333; border-bottom: 2px solid #eee; padding-bottom: 5px; }
+    label { display: block; margin-bottom: 5px; font-weight: bold; color: #555; }
+    .log-area { border: 1px solid #ccc; padding: 10px; min-height: 100px; margin-top:10px; background-color: #f9f9f9; border-radius: 4px; max-height: 250px; overflow-y: auto; font-family: 'Courier New', Courier, monospace; font-size: 0.9em; }
+    .log-area p { margin: 2px 0; padding-bottom: 2px; border-bottom: 1px dotted #eee; }
+    .log-area p:last-child { border-bottom: none; }
+    .assistant-chunk { color: #0056b3; font-weight: bold; }
+    .sent-chunk { color: #28a745; }
+    .error-log { color: #dc3545; font-weight: bold; }
+    .settings-group { margin-bottom: 20px; padding: 15px; border: 1px dashed #ddd; border-radius: 8px; background-color: #fafafa; }
+    #status { margin-top: 15px; padding: 10px; background-color: #e9ecef; border-radius: 4px; text-align: center; font-weight: bold; }
+    .simulation-notice { padding: 10px; background-color: #fff3cd; border: 1px solid #ffeeba; color: #856404; border-radius: 4px; text-align: center; font-weight: bold; margin-bottom: 15px; }
+    .info-notice { padding: 10px; background-color: #d1ecf1; border: 1px solid #bee5eb; color: #0c5460; border-radius: 4px; margin-bottom: 15px; font-size: 0.9em; }
+  </style>
+</head>
+<body>
+
+  <div id="conversation-container">
+    <h1>Realtime Speech-to-Speech to Avatar Pipeline</h1>
+    <div id="simulationNoticeContainer"></div>
+
+    <div class="info-notice">
+      <b>Session ID Logic:</b> A unique session ID is generated for each user speech input and OpenAI response. This allows proper handling of interruptions and separate processing of each response.
+    </div>
+    
+    <button onclick="startSession()" id="start-session-button">Start Conversation</button>
+    <!-- New Mute Toggle Button -->
+    <button onclick="toggleMicrophone()" id="toggle-mic-button" style="display:none;">Mute Mic</button>
+    <button onclick="endSession()" id="end-session-button" style="display:none;">End Conversation</button>
+    <div id="status">Status: Idle</div>
+
+    <div class="settings-group">
+        <h2>MuseTalk Pipeline Settings</h2>
+        <label for="musetalkSessionIdInput">MuseTalk Base Session ID:</label>
+        <input type="text" id="musetalkSessionIdInput" value="demo_session_01">
+        
+        <h3>Chunking & Pacing Logic</h3>
+        <p style="font-size: 0.9em; color: #666;">
+          These settings control how the live response is broken down and sent to the backend.
+        </p>
+        
+        <label for="initialChunkWords">1. First Punctuation Chunk - Min Words:</label>
+        <input type="number" id="initialChunkWords" value="8" min="1">
+
+        <label for="pacingChunkMinWords">2. Subsequent Punctuation Chunks - Min Words:</label>
+        <input type="number" id="pacingChunkMinWords" value="6" min="1">
+        
+        <label for="pacingChunkTargetWords">3. Long Sentence Breaker - Target Words (if no early punctuation):</label>
+        <input type="number" id="pacingChunkTargetWords" value="12" min="1">
+
+        <label for="chunkSendDelay">4. Delay Between Chunks (ms):</label>
+        <input type="number" id="chunkSendDelay" value="100" min="0">
+    </div>
+
+    <h2>Assistant's Live Response (from OpenAI)</h2>
+    <div id="assistantTranscriptArea" class="log-area"></div>
+    
+    <h2>Chunks Sent to MuseTalk Server (Python Backend)</h2>
+    <div id="sentChunksLog" class="log-area"></div>
+    
+  </div>
+
+  <script>
+    // ---- CONFIGURATION ----
+    const SIMULATE_PYTHON_SERVER = false; 
+    const PYTHON_SERVER_PORT = 5000;
+    const CHUNK_POST_URL = `http://localhost:${PYTHON_SERVER_PORT}/api/receive-chunk`;
+    // ---- END CONFIGURATION ----
+    
+    let pc, dc, micStream, audioEl, ephemeralKey;
+    let isMicMuted = false; // New state variable for mute status
+
+    const startButton = document.getElementById('start-session-button');
+    const endButton = document.getElementById('end-session-button');
+    const toggleMicButton = document.getElementById('toggle-mic-button'); // New button reference
+    const statusDiv = document.getElementById('status');
+    const assistantTranscriptArea = document.getElementById('assistantTranscriptArea');
+    const sentChunksLog = document.getElementById('sentChunksLog');
+    const musetalkSessionIdInput = document.getElementById('musetalkSessionIdInput');
+    const simulationNoticeContainer = document.getElementById('simulationNoticeContainer');
+
+    let INITIAL_CHUNK_MIN_WORDS, PACING_CHUNK_MIN_WORDS, PACING_CHUNK_TARGET_WORDS, CHUNK_SEND_DELAY_MS;
+    const PUNCTUATION_TO_SPLIT_ON_REGEX = /[.?!,;]/; 
+
+    let currentResponseId = 0;
+    let isProcessingResponse = false;
+
+    let chunkSendQueue = [];
+    let isProcessingSendQueue = false;
+    let isFirstChunkOfSession = true;
+    let chunkingProcessingBuffer = ""; 
+    let fullTranscriptDisplay = ""; 
+
+    if (SIMULATE_PYTHON_SERVER) {
+        const notice = document.createElement('div');
+        notice.className = 'simulation-notice';
+        notice.innerHTML = '⚠️ PYTHON SERVER SIMULATION IS ACTIVE ⚠️<br/>Chunks will be logged but not sent to a real backend.';
+        simulationNoticeContainer.appendChild(notice);
+    }
+
+    function updateChunkingParameters() {
+        INITIAL_CHUNK_MIN_WORDS = parseInt(document.getElementById('initialChunkWords').value, 10) || 8;
+        PACING_CHUNK_MIN_WORDS = parseInt(document.getElementById('pacingChunkMinWords').value, 10) || 6;
+        PACING_CHUNK_TARGET_WORDS = parseInt(document.getElementById('pacingChunkTargetWords').value, 10) || 12;
+        CHUNK_SEND_DELAY_MS = parseInt(document.getElementById('chunkSendDelay').value, 10) || 100;
+    }
+    
+    function logTo(area, message, type = 'info') {
+        const p = document.createElement('p');
+        p.className = `${type}-log`;
+        p.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
+        area.appendChild(p);
+        area.scrollTop = area.scrollHeight;
+    }
+    
+    function setUIState(isSessionActive) {
+        startButton.disabled = isSessionActive;
+        endButton.style.display = isSessionActive ? 'inline-block' : 'none';
+        toggleMicButton.style.display = isSessionActive ? 'inline-block' : 'none'; // Show/hide mute button
+        
+        document.getElementById('musetalkSessionIdInput').disabled = isSessionActive;
+        document.getElementById('initialChunkWords').disabled = isSessionActive;
+        document.getElementById('pacingChunkMinWords').disabled = isSessionActive;
+        document.getElementById('pacingChunkTargetWords').disabled = isSessionActive;
+        document.getElementById('chunkSendDelay').disabled = isSessionActive;
+        
+        if (!isSessionActive) {
+            assistantTranscriptArea.innerHTML = '';
+            sentChunksLog.innerHTML = '';
+            chunkingProcessingBuffer = "";
+            fullTranscriptDisplay = "";
+            // Reset mute button on session end
+            isMicMuted = false;
+            toggleMicButton.textContent = 'Mute Mic';
+            toggleMicButton.classList.remove('muted-state');
+        }
+    }
+
+    // New function to toggle the microphone
+    function toggleMicrophone() {
+        if (!micStream) return; // Safety check
+
+        isMicMuted = !isMicMuted; // Flip the state
+
+        // Enable or disable all audio tracks in the stream
+        micStream.getAudioTracks().forEach(track => {
+            track.enabled = !isMicMuted;
+        });
+
+        // Update button text and style
+        if (isMicMuted) {
+            toggleMicButton.textContent = 'Unmute Mic';
+            toggleMicButton.classList.add('muted-state');
+            statusDiv.textContent = 'Mic Muted';
+        } else {
+            toggleMicButton.textContent = 'Mute Mic';
+            toggleMicButton.classList.remove('muted-state');
+            statusDiv.textContent = 'Session active. Speak now.';
+        }
+    }
+    
+    function startNewResponse() {
+        currentResponseId++;
+        isProcessingResponse = true;
+        isFirstChunkOfSession = true;
+        chunkingProcessingBuffer = "";
+        fullTranscriptDisplay = "";
+        logTo(sentChunksLog, `--- New Response #${currentResponseId} Started ---`, 'info');
+    }
+
+    function endCurrentResponse() {
+        if (isProcessingResponse) {
+            if (chunkingProcessingBuffer.trim().length > 0) {
+                processAndSendStreamedChunks(true);
+            }
+            isProcessingResponse = false;
+            logTo(sentChunksLog, `--- Response #${currentResponseId} Completed ---`, 'info');
+        }
+    }
+
+    async function queueChunkForSending(chunkText) {
+      chunkSendQueue.push({text: chunkText, responseId: currentResponseId});
+      if (!isProcessingSendQueue) {
+        processNextChunkInQueue();
+      }
+    }
+
+    async function processNextChunkInQueue() {
+        if (chunkSendQueue.length === 0) {
+            isProcessingSendQueue = false;
+            return;
+        }
+        isProcessingSendQueue = true;
+        const {text: chunkText, responseId} = chunkSendQueue.shift();
+        
+        const baseSessionId = musetalkSessionIdInput.value.trim();
+        const fullSessionId = `${baseSessionId}_resp_${responseId}`;
+
+        if (!baseSessionId && !SIMULATE_PYTHON_SERVER) {
+            logTo(sentChunksLog, `ERROR: Cannot send chunk. MuseTalk Base Session ID is required.`, 'error');
+            isProcessingSendQueue = false;
+            setTimeout(processNextChunkInQueue, CHUNK_SEND_DELAY_MS);
+            return;
+        }
+
+        logTo(sentChunksLog, `Sending to SID [${fullSessionId}]: "${chunkText}"`, 'sent-chunk');
+
+        if (SIMULATE_PYTHON_SERVER) {
+            console.log(`[SIMULATED SEND] Chunk: "${chunkText}", Session ID: "${fullSessionId}"`);
+        } else {
+            try {
+                const response = await fetch(CHUNK_POST_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ chunk: chunkText, session_id: fullSessionId }),
+                });
+                if (!response.ok) {
+                    const errorData = await response.json();
+                    logTo(sentChunksLog, `ERROR sending chunk: ${response.status} - ${errorData.error || 'Unknown Error'}`, 'error');
+                }
+            } catch (error) {
+                logTo(sentChunksLog, `FATAL: Network error sending chunk: ${error.message}`, 'error');
+            }
+        }
+        isProcessingSendQueue = false;
+        if (chunkSendQueue.length > 0) {
+            setTimeout(processNextChunkInQueue, CHUNK_SEND_DELAY_MS);
+        }
+    }
+
+    async function startSession() {
+      updateChunkingParameters(); setUIState(true); statusDiv.textContent = 'Starting session...';
+      currentResponseId = 0; isProcessingResponse = false;
+      isMicMuted = false; // Ensure mic is unmuted at the start
+      try {
+        const res = await fetch("/session"); const session = await res.json(); ephemeralKey = session.client_secret.value;
+        statusDiv.textContent = 'Ephemeral key acquired.';
+        pc = new RTCPeerConnection();
+        pc.onconnectionstatechange = () => { statusDiv.textContent = `WebRTC State: ${pc.connectionState}`; if (["failed", "disconnected", "closed"].includes(pc.connectionState)) endSession(); };
+        if (audioEl) audioEl.remove(); audioEl = document.createElement("audio"); audioEl.autoplay = true; document.body.appendChild(audioEl);
+        pc.ontrack = e => { audioEl.srcObject = e.streams[0] || e.streams; };
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true }); micStream.getTracks().forEach(track => pc.addTrack(track, micStream));
+        dc = pc.createDataChannel("oai-events", {ordered: true});
+        dc.onopen = () => console.log("Data channel opened."); dc.onclose = () => console.log("Data channel closed.");
+        dc.addEventListener("message", (e) => {
+          const data = JSON.parse(e.data);
+          
+          if (data.type === "response.audio_transcript.delta" && data.delta) {
+            if (!isProcessingResponse) {
+              startNewResponse();
+            }
+            assistantTranscriptArea.innerHTML = `<p>${fullTranscriptDisplay}${data.delta}</p>`; 
+            chunkingProcessingBuffer += data.delta; processAndSendStreamedChunks(); 
+          } else if (data.type === "response.audio_transcript.done") {
+            fullTranscriptDisplay = data.transcript; 
+            assistantTranscriptArea.innerHTML = `<p class="assistant-chunk">${fullTranscriptDisplay}</p>`;
+            processAndSendStreamedChunks(true);
+            endCurrentResponse();
+          } else if (data.type === "error") { 
+            logTo(assistantTranscriptArea, `ERROR: ${data.message}`, 'error'); 
+            endCurrentResponse();
+            endSession(); 
+          }
+        });
+        const offer = await pc.createOffer(); await pc.setLocalDescription(offer);
+        const model = "gpt-4o";
+        const sdpRes = await fetch(`https://api.openai.com/v1/realtime?model=${model}`, { method: "POST", body: offer.sdp, headers: { Authorization: `Bearer ${ephemeralKey}`, "Content-Type": "application/sdp" }, });
+        const answerSdp = await sdpRes.text(); await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+        statusDiv.textContent = 'Session active. Speak now.';
+      } catch (error) { statusDiv.textContent = `Error: ${error.message}`; console.error("Error starting session:", error); setUIState(false); if (pc) pc.close(); }
+    }
+
+    function endSession() {
+      if (pc) { pc.getSenders().forEach(sender => sender.track?.stop()); pc.close(); pc = null; }
+      micStream?.getTracks().forEach(track => track.stop()); audioEl?.srcObject?.getTracks().forEach(track => track.stop());
+      if (audioEl) audioEl.remove();
+      
+      endCurrentResponse();
+      
+      if (currentResponseId > 0) {
+        queueChunkForSending("__END_SESSION__"); 
+      }
+      
+      setUIState(false); 
+      statusDiv.textContent = 'Session ended.';
+      currentResponseId = 0;
+      isProcessingResponse = false;
+    }
+    
+    function processAndSendStreamedChunks(isFlush = false) {
+        while (true) {
+            let chunkToSend = null;
+            let chunkLengthInOriginalBuffer = 0;
+            const sentenceEndMatch = chunkingProcessingBuffer.match(PUNCTUATION_TO_SPLIT_ON_REGEX);
+            if (sentenceEndMatch) {
+                const sentenceEndIndex = sentenceEndMatch.index + 1;
+                const potentialChunk = chunkingProcessingBuffer.substring(0, sentenceEndIndex);
+                const wordCount = potentialChunk.split(/\s+/).filter(Boolean).length;
+                const minWords = isFirstChunkOfSession ? INITIAL_CHUNK_MIN_WORDS : PACING_CHUNK_MIN_WORDS;
+                if (wordCount >= minWords) {
+                    chunkToSend = potentialChunk;
+                    chunkLengthInOriginalBuffer = sentenceEndIndex;
+                }
+            }
+            if (!chunkToSend) {
+                const words_in_buffer = chunkingProcessingBuffer.split(/\s+/).filter(Boolean);
+                if (words_in_buffer.length > PACING_CHUNK_TARGET_WORDS) {
+                    const candidateWords = words_in_buffer.slice(0, PACING_CHUNK_TARGET_WORDS);
+                    let textToConsider = candidateWords.join(" ");
+                    let lastPunctIndexInCandidate = -1;
+                    for (let i = textToConsider.length - 1; i >= 0; i--) {
+                        if (PUNCTUATION_TO_SPLIT_ON_REGEX.test(textToConsider[i])) {
+                            lastPunctIndexInCandidate = i;
+                            break;
+                        }
+                    }
+                    const trimmedTextToConsider = textToConsider.trimRight();
+                    if (lastPunctIndexInCandidate !== -1 && lastPunctIndexInCandidate < trimmedTextToConsider.length - 1) {
+                        const refinedChunk = trimmedTextToConsider.substring(0, lastPunctIndexInCandidate + 1);
+                        if (refinedChunk.trim().split(/\s+/).filter(Boolean).length > 0) {
+                            chunkToSend = refinedChunk;
+                        } else {
+                            chunkToSend = trimmedTextToConsider;
+                        }
+                    } else {
+                        chunkToSend = textToConsider; 
+                    }
+                    const finalWordsOfChunk = chunkToSend.split(/\s+/).filter(Boolean);
+                    let currentSearchOffset = 0;
+                    let calculatedLength = 0;
+                    let allWordsMatched = true;
+                    for (let i = 0; i < finalWordsOfChunk.length; i++) {
+                        const wordToFind = finalWordsOfChunk[i];
+                        const wordIndexInRemainingBuffer = chunkingProcessingBuffer.substring(currentSearchOffset).indexOf(wordToFind);
+                        if (wordIndexInRemainingBuffer === -1) {
+                            console.warn("Word mismatch calculating chunk length. Word:", wordToFind, "Buffer segment:", chunkingProcessingBuffer.substring(currentSearchOffset));
+                            calculatedLength = chunkToSend.length;
+                            allWordsMatched = false;
+                            break;
+                        }
+                        const absoluteWordStartIndex = currentSearchOffset + wordIndexInRemainingBuffer;
+                        calculatedLength = absoluteWordStartIndex + wordToFind.length;
+                        currentSearchOffset = calculatedLength;
+                    }
+                    if(allWordsMatched) {
+                        if (calculatedLength < chunkingProcessingBuffer.length && chunkingProcessingBuffer[calculatedLength] === ' ') {
+                            calculatedLength++;
+                        }
+                    } else {
+                         if (calculatedLength < chunkingProcessingBuffer.length && chunkingProcessingBuffer.substring(calculatedLength).startsWith(" ")) {
+                             calculatedLength++;
+                         }
+                    }
+                    chunkLengthInOriginalBuffer = calculatedLength;
+                }
+            }
+            if (!chunkToSend && isFlush && chunkingProcessingBuffer.trim().length > 0) {
+                chunkToSend = chunkingProcessingBuffer;
+                chunkLengthInOriginalBuffer = chunkingProcessingBuffer.length;
+            }
+            if (chunkToSend) {
+                const trimmedChunk = chunkToSend.trim();
+                if(trimmedChunk) {
+                    queueChunkForSending(trimmedChunk);
+                    const endsWithPunct = PUNCTUATION_TO_SPLIT_ON_REGEX.test(trimmedChunk.slice(-1));
+                    fullTranscriptDisplay += trimmedChunk + (endsWithPunct ? " " : " ");
+                    if (isFirstChunkOfSession) {
+                        isFirstChunkOfSession = false;
+                    }
+                }
+                chunkingProcessingBuffer = chunkingProcessingBuffer.substring(chunkLengthInOriginalBuffer);
+            } else {
+                break;
+            }
+        }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => setUIState(false));
+  </script>
+</body>
+</html>
